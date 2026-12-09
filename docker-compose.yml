@@ -1,0 +1,83 @@
+# Stack complète : MySQL -> Backend Spring Boot -> Frontend Angular (+ monitoring Prometheus/Grafana)
+# Lancement : docker compose up -d      Arrêt : docker compose down
+name: gestionprojets
+
+services:
+  mysql-db:
+    # Variante Debian de MySQL 8.0 : l'image mysql:8.0 standard (Oracle Linux 9) exige un CPU
+    # x86-64-v2 (instruction POPCNT) que VirtualBox ne fournit pas à la VM sur ce PC.
+    image: mysql:8.0-debian
+    container_name: mysql-db
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: test_db
+    volumes:
+      - mysql-data:/var/lib/mysql          # volume persistant : les données survivent au "down"
+    networks: [devops-net]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-proot"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  backend:
+    image: ${BACKEND_IMAGE:-benmohamedfedi-4ssa1-gestionprojets-backend}:${IMAGE_TAG:-latest}
+    build: ./backend
+    container_name: backend
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql-db:3306/test_db?createDatabaseIfNotExist=true
+      SPRING_DATASOURCE_USERNAME: root
+      SPRING_DATASOURCE_PASSWORD: root
+    depends_on:
+      mysql-db:
+        condition: service_healthy         # le backend démarre APRÈS la base
+    ports:
+      - "8089:8080"
+    networks: [devops-net]
+    restart: unless-stopped
+
+  frontend:
+    image: ${FRONTEND_IMAGE:-benmohamedfedi-4ssa1-gestionprojets-frontend}:${IMAGE_TAG:-latest}
+    build: ./frontend
+    container_name: frontend
+    depends_on:
+      - backend                            # le frontend démarre APRÈS le backend
+    ports:
+      - "8081:80"
+    networks: [devops-net]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    networks: [devops-net]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on: [prometheus]
+    ports:
+      - "3000:3000"
+    networks: [devops-net]
+    restart: unless-stopped
+
+networks:
+  devops-net:                              # réseau Docker dédié : les services se parlent par leur nom
+    driver: bridge
+
+volumes:
+  mysql-data:
+  grafana-data:

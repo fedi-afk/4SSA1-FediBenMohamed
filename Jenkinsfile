@@ -1,6 +1,10 @@
-// Pipeline CI - Projet DevOps 4SSA1 (Fedi Ben Mohamed)
-// Job Jenkins de type "Pipeline script from SCM" : Jenkins lit ce fichier depuis le dépôt Git
-// en utilisant les credentials GitHub configurés dans le job (ID : github-credentials).
+// Pipeline CI/CD - Projet DevOps 4SSA1 (Fedi Ben Mohamed)
+// Job Jenkins "Pipeline script from SCM" : Jenkins lit ce fichier dans le dépôt GitHub
+// avec le credential SSH "github-credentials".
+//
+//  CI      : Git -> clean -> compile -> tests (JUnit + JaCoCo) -> SonarQube -> Quality Gate -> JAR
+//  Docker  : build des images backend/frontend -> push Docker Hub (si configuré)
+//  CD      : docker compose up (MySQL + backend + frontend + Prometheus + Grafana) -> vérification
 
 pipeline {
     agent any
@@ -8,6 +12,7 @@ pipeline {
     options {
         skipDefaultCheckout(true)   // la récupération du code est faite dans un stage dédié
         timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '15'))
     }
 
     tools {
@@ -16,7 +21,10 @@ pipeline {
     }
 
     environment {
-        BACKEND = 'backend'
+        BACKEND        = 'backend'
+        // Règle de nommage des images : nomprenom-classe-nomProjet (Docker exige des minuscules)
+        BACKEND_IMAGE  = 'benmohamedfedi-4ssa1-gestionprojets-backend'
+        FRONTEND_IMAGE = 'benmohamedfedi-4ssa1-gestionprojets-frontend'
     }
 
     stages {
@@ -30,50 +38,119 @@ pipeline {
 
         stage('Nettoyage') {
             steps {
-                dir("${BACKEND}") {
-                    sh 'mvn -B clean'
-                }
+                dir("${BACKEND}") { sh 'mvn -B clean' }
             }
         }
 
         stage('Compilation') {
             steps {
-                dir("${BACKEND}") {
-                    sh 'mvn -B compile'
-                }
+                dir("${BACKEND}") { sh 'mvn -B compile' }
             }
         }
 
         stage('Tests unitaires') {
             steps {
-                dir("${BACKEND}") {
-                    sh 'mvn -B test'
-                }
+                // "test" lance JUnit ; JaCoCo calcule la couverture (target/site/jacoco/jacoco.xml)
+                dir("${BACKEND}") { sh 'mvn -B test' }
             }
             post {
                 always {
-                    junit allowEmptyResults: true,
-                          testResults: "${BACKEND}/target/surefire-reports/*.xml"
+                    junit allowEmptyResults: true, testResults: 'backend/target/surefire-reports/*.xml'
+                }
+            }
+        }
+
+        stage('Analyse SonarQube') {
+            steps {
+                // "SonarQube" = serveur déclaré dans Manage Jenkins > System > SonarQube servers
+                // (URL + credential sonar-token injectés automatiquement, le token n'est jamais dans Git)
+                withSonarQubeEnv('SonarQube') {
+                    dir("${BACKEND}") { sh 'mvn -B sonar:sonar' }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                // SonarQube rappelle Jenkins (webhook) quand l'analyse est terminée
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
                 }
             }
         }
 
         stage('Génération du JAR') {
             steps {
-                dir("${BACKEND}") {
-                    sh 'mvn -B package -DskipTests'
+                dir("${BACKEND}") { sh 'mvn -B package -DskipTests' }
+            }
+            post {
+                success {
+                    archiveArtifacts artifacts: 'backend/target/*.jar', fingerprint: true
                 }
+            }
+        }
+
+        stage('Build images Docker') {
+            steps {
+                sh '''
+                    docker compose build backend frontend
+                    docker tag ${BACKEND_IMAGE}:latest  ${BACKEND_IMAGE}:${BUILD_NUMBER}
+                    docker tag ${FRONTEND_IMAGE}:latest ${FRONTEND_IMAGE}:${BUILD_NUMBER}
+                    docker images | grep benmohamedfedi
+                '''
+            }
+        }
+
+        stage('Push Docker Hub') {
+            // Activé seulement si la variable globale DOCKERHUB_USER est définie dans Jenkins
+            // (Manage Jenkins > System > Global properties) + credential "dockerhub-credentials"
+            when { expression { return env.DOCKERHUB_USER?.trim() } }
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials',
+                                                  usernameVariable: 'DH_USER', passwordVariable: 'DH_TOKEN')]) {
+                    sh '''
+                        echo "$DH_TOKEN" | docker login -u "$DH_USER" --password-stdin
+                        for img in ${BACKEND_IMAGE} ${FRONTEND_IMAGE}; do
+                            for tag in ${BUILD_NUMBER} latest; do
+                                docker tag $img:$tag $DOCKERHUB_USER/$img:$tag
+                                docker push $DOCKERHUB_USER/$img:$tag
+                            done
+                        done
+                        docker logout
+                    '''
+                }
+            }
+        }
+
+        stage('Déploiement (Docker Compose)') {
+            steps {
+                // MySQL -> backend -> frontend (+ Prometheus, Grafana) sur le réseau devops-net
+                sh 'docker compose up -d --remove-orphans'
+            }
+        }
+
+        stage('Vérification du déploiement') {
+            steps {
+                sh '''
+                    for i in $(seq 1 30); do
+                        curl -sf http://localhost:8089/actuator/health && break
+                        sleep 5
+                    done
+                    echo
+                    curl -sf -o /dev/null -w "Frontend HTTP %{http_code}\\n" http://localhost:8081/
+                    curl -sf http://localhost:8081/api/projet/all > /dev/null && echo "API via Nginx : OK"
+                    docker compose ps
+                '''
             }
         }
     }
 
     post {
         success {
-            archiveArtifacts artifacts: "${BACKEND}/target/*.jar", fingerprint: true
-            echo 'Pipeline CI terminé avec succès : JAR généré et archivé.'
+            echo 'Pipeline terminé avec succès : app sur http://localhost:8081 , Grafana sur http://localhost:3000'
         }
         failure {
-            echo 'Le pipeline a échoué : voir le stage en rouge dans Blue Ocean.'
+            echo 'Le pipeline a échoué : voir le stage en rouge (Blue Ocean) et ses logs.'
         }
     }
 }
