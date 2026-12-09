@@ -102,23 +102,23 @@ pipeline {
         }
 
         stage('Push Docker Hub') {
-            // Activé seulement si la variable globale DOCKERHUB_USER est définie dans Jenkins
-            // (Manage Jenkins > System > Global properties) + credential "dockerhub-credentials"
+            // Activé si la variable globale DOCKERHUB_USER est définie (Manage Jenkins > System > Global properties).
+            // Authentification : l'utilisateur jenkins de la VM est connecté à Docker Hub une seule fois avec
+            // "sudo -u jenkins -H docker login" (connexion web, aucun mot de passe/token dans Jenkins ni dans Git).
             when { expression { return env.DOCKERHUB_USER?.trim() } }
             steps {
-                withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials',
-                                                  usernameVariable: 'DH_USER', passwordVariable: 'DH_TOKEN')]) {
-                    sh '''
-                        echo "$DH_TOKEN" | docker login -u "$DH_USER" --password-stdin
-                        for img in ${BACKEND_IMAGE} ${FRONTEND_IMAGE}; do
-                            for tag in ${BUILD_NUMBER} latest; do
-                                docker tag $img:$tag $DOCKERHUB_USER/$img:$tag
-                                docker push $DOCKERHUB_USER/$img:$tag
-                            done
+                sh '''
+                    if ! grep -q "index.docker.io" "$HOME/.docker/config.json" 2>/dev/null; then
+                        echo "Jenkins n'est pas connecté à Docker Hub (sudo -u jenkins -H docker login) : push ignoré"
+                        exit 0
+                    fi
+                    for img in ${BACKEND_IMAGE} ${FRONTEND_IMAGE}; do
+                        for tag in ${BUILD_NUMBER} latest; do
+                            docker tag $img:$tag $DOCKERHUB_USER/$img:$tag
+                            docker push $DOCKERHUB_USER/$img:$tag
                         done
-                        docker logout
-                    '''
-                }
+                    done
+                '''
             }
         }
 
